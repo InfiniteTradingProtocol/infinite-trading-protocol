@@ -226,8 +226,24 @@
     const stake = choice("Gauge staking");
     stake.input.value = String(s.stakingEnabled);
     const nextOwner = field("New owner (two-step transfer)");
-    const lookup = field("Check keeper address", await ctx.factory.defaultKeeper());
+    const defaultKeeper = await ctx.factory.defaultKeeper();
+    const lookup = field("Check keeper address", defaultKeeper);
     const lookupOut = h("p", { class: "muted", role: "status" });
+    // Fees are pulled: harvest credits the keeper that called it; anyone may send claimFees/payDao and the
+    // tokens go only to the entitled address (claimFees) or the factory treasury (payDao).
+    const feeTokens = [...new Set([s.token0, s.token1, s.rewardToken].map((t) => ethers.getAddress(t)))];
+    const owedRows = await Promise.all(feeTokens.map(async (t) => {
+      const [keeperOwed, strategistOwed, dao] = await Promise.all([v.feesOwed(defaultKeeper, t), v.feesOwed(s.strategist, t), v.daoOwed(t)]);
+      return row(`Owed in ${t}`, `default keeper ${keeperOwed}${C.eq(s.strategist, defaultKeeper) ? " (also strategist)" : ` · strategist ${strategistOwed}`} · DAO ${dao} (raw units)`);
+    }));
+    const claimTo = field("Fee recipient (claimFees pays this address)", defaultKeeper);
+    const claimToken = field(`Fee token (${feeTokens.join(", ")})`, feeTokens[0]);
+    const daoToken = field("DAO fee token", feeTokens[0]);
+    const feeToken = (input) => {
+      const t = address(input.value);
+      if (!feeTokens.some((f) => C.eq(f, t))) throw new Error("Token is not one of this vault's fee tokens.");
+      return t;
+    };
     const rewardInPair = C.eq(s.rewardToken, s.token0) || C.eq(s.rewardToken, s.token1);
     return card(`${s.name} · ${s.symbol} · Aero v2`,
       h("p", { class: C.eq(s.owner, CFG.dao) ? "result ok" : "result warn" },
@@ -255,7 +271,8 @@
         addrRow(ctx.chain, "Strategist", s.strategist),
         row("Income fees (independent % of gross)", `DAO ${daoFeeBps} · strategist ${s.strategistBps} · keeper ${s.keeperBps} bps`),
         row("Exit fee (kept by holders)", `${s.exitBps} bps`),
-        row("Risk (deviation / slippage / swap size)", `${s.maxDeviationBps} / ${s.maxSlippageBps} / ${s.maxSwapBps} bps`)),
+        row("Risk (deviation / slippage / swap size)", `${s.maxDeviationBps} / ${s.maxSlippageBps} / ${s.maxSwapBps} bps`),
+        ...owedRows),
       h("div", { class: "form" }, lookup.node), h("button", { class: "btn small", onclick: async () => {
         try {
           const a = address(lookup.input.value);
@@ -277,6 +294,17 @@
       ]), ownerGuard),
       action(ctx, "Set profit unlock time", [unlock], () => tx("setProfitUnlockTime", [C.int(unlock.input.value, ...L.unlock, "Unlock time")]), ownerGuard),
       h("p", { class: "muted" }, "The new unlock time applies from the next harvest; keep it at least the harvest interval."),
+      action(ctx, "Claim fees to recipient", [claimTo, claimToken], async () => {
+        const a = address(claimTo.input.value), t = feeToken(claimToken.input);
+        if (await v.feesOwed(a, t) === 0n) throw new Error("Nothing is owed to this address in this token.");
+        return tx("claimFees", [a, t]);
+      }, daoGuard),
+      action(ctx, "Pay DAO fees to treasury", [daoToken], async () => {
+        const t = feeToken(daoToken.input);
+        if (await v.daoOwed(t) === 0n) throw new Error("No DAO fee is owed in this token.");
+        return tx("payDao", [t]);
+      }, daoGuard),
+      h("p", { class: "muted" }, "Anyone may send these; the tokens go only to the entitled address or the treasury. The EC2 keeper also claims on its own once fees cover the gas."),
       action(ctx, "Set extra keeper", [keeper, enabled], () => tx("setKeeper", [address(keeper.input.value), enabled.input.value === "true"]), ownerGuard),
       action(ctx, "Set open harvest", [open], () => tx("setOpenHarvest", [open.input.value === "true"]), ownerGuard),
       action(ctx, "Set reward route", [routeIn], async () => {

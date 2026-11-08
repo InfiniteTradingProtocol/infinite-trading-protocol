@@ -310,6 +310,9 @@ function harnessV2(overrides = {}) {
     strategist: async () => dao, strategistBps: async () => 0n, keeperBps: async () => 50n, exitBps: async () => 0n,
     maxDeviationBps: async () => 300n, maxSlippageBps: async () => 200n, maxSwapBps: async () => 50n,
     rewardRoute: async () => [], isKeeper: async () => true, extraKeepers: async () => false,
+    // The default keeper (other) is owed 7 of token0; the DAO 3 of the reward token.
+    feesOwed: async (account, token) => (core.eq(account, other) && core.eq(token, other) ? 7n : 0n),
+    daoOwed: async (token) => (core.eq(token, routeA) ? 3n : 0n),
     automationFactory: async () => { throw new Error("v1 ABI used on v2 vault"); },
     ...overrides.vault,
   };
@@ -427,6 +430,9 @@ test("v2 vault panel uses the v2 ABI and queues owner and DAO actions", async ()
   await h.queue(V, "Set open harvest", { 0: "true" });
   await h.queue(V, "Set reward route", { 0: `${routeA}, ${routeB}` });
   await h.queue(V, "Set gauge (DAO)", { 0: other });
+  assert.match(V.textContent, /default keeper 7 · strategist 0 · DAO 0/);
+  await h.queue(V, "Claim fees to recipient", { 0: other, 1: other });
+  await h.queue(V, "Pay DAO fees to treasury", { 0: routeA });
   assert.deepEqual(h.batches.map(call), [
     { name: "setFees", args: [other, 500, 100, 10] },
     { name: "setRisk", args: [300, 200, 50] },
@@ -435,6 +441,8 @@ test("v2 vault panel uses the v2 ABI and queues owner and DAO actions", async ()
     { name: "setOpenHarvest", args: [true] },
     { name: "setRewardRoute", args: [[routeA, routeB]] },
     { name: "setGauge", args: [other] },
+    { name: "claimFees", args: [other, other] },
+    { name: "payDao", args: [routeA] },
   ]);
   assert.ok(h.batches.every((tx) => core.eq(tx.to, v2Vault)));
 });
@@ -450,6 +458,9 @@ test("v2 vault actions fail closed on out-of-range or unsafe inputs", async () =
   assert.match((await h.queue(V, "Set reward route", { 0: routeA })).textContent, /not DAO-approved/);
   assert.match((await h.queue(V, "Set reward route", { 0: `${v2Pool}, ${v2Pool}` })).textContent, /unique/);
   assert.match((await h.queue(V, "Set gauge staking (DAO)", { 0: "true" })).textContent, /no gauge/);
+  assert.match((await h.queue(V, "Claim fees to recipient", { 0: dao, 1: other })).textContent, /Nothing is owed/);
+  assert.match((await h.queue(V, "Claim fees to recipient", { 0: other, 1: v2Pool })).textContent, /not one of this vault's fee tokens/);
+  assert.match((await h.queue(V, "Pay DAO fees to treasury", { 0: other })).textContent, /No DAO fee/);
   assert.equal(h.batches.length, 0);
 });
 
